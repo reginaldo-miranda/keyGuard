@@ -1,0 +1,59 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: keyguard-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-keyguard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-keyguard_dev_pass_2026}
+      POSTGRES_DB: ${POSTGRES_DB:-keyguard}
+    ports:
+      - "${POSTGRES_HOST_PORT:-5433}:5432"
+    volumes:
+      - keyguard_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-keyguard} -d ${POSTGRES_DB:-keyguard}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    container_name: keyguard-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PORT: ${API_PORT:-4000}
+      DATABASE_URL: ${DATABASE_URL}
+      ADMIN_API_KEY: ${ADMIN_API_KEY}
+      ED25519_PRIVATE_KEY_B64: ${ED25519_PRIVATE_KEY_B64}
+      ED25519_PUBLIC_KEY_B64: ${ED25519_PUBLIC_KEY_B64}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      ASAAS_WEBHOOK_TOKEN: ${ASAAS_WEBHOOK_TOKEN:-}
+      MERCADOPAGO_WEBHOOK_SECRET: ${MERCADOPAGO_WEBHOOK_SECRET:-}
+    ports:
+      - "${API_PORT:-4000}:4000"
+
+  admin:
+    build:
+      context: .
+      dockerfile: apps/admin/Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4000}
+    container_name: keyguard-admin
+    restart: unless-stopped
+    depends_on:
+      - api
+    environment:
+      PORT: 3000
+      API_INTERNAL_URL: ${API_INTERNAL_URL:-http://api:4000}
+      ADMIN_API_KEY: ${ADMIN_API_KEY}
+    ports:
+      - "${ADMIN_PORT:-3000}:3000"
+
+volumes:
+  keyguard_pgdata:

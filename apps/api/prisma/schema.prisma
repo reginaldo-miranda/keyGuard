@@ -1,0 +1,114 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum LicenseStatus {
+  ACTIVE
+  TRIAL
+  PAST_DUE
+  REVOKED
+  EXPIRED
+}
+
+model Product {
+  id          String        @id @default(cuid())
+  slug        String        @unique
+  name        String
+  description String?
+  createdAt   DateTime      @default(now())
+  plans       PlanProduct[]
+  activations Activation[]
+  trials      TrialRecord[]
+}
+
+model Plan {
+  id               String        @id @default(cuid())
+  slug             String        @unique
+  name             String
+  maxActivations   Int           @default(2)
+  offlineGraceDays Int           @default(7)
+  trialDays        Int           @default(7)
+  features         String[]      @default([])
+  createdAt        DateTime      @default(now())
+  products         PlanProduct[]
+  licenses         License[]
+}
+
+model PlanProduct {
+  planId    String
+  productId String
+  plan      Plan    @relation(fields: [planId], references: [id], onDelete: Cascade)
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@id([planId, productId])
+}
+
+model License {
+  id                     String        @id @default(cuid())
+  key                    String        @unique
+  customerEmail          String
+  customerName           String?
+  planId                 String
+  plan                   Plan          @relation(fields: [planId], references: [id])
+  status                 LicenseStatus @default(ACTIVE)
+  expiresAt              DateTime?
+  externalCustomerId     String?
+  externalSubscriptionId String?
+  createdAt              DateTime      @default(now())
+  updatedAt              DateTime      @updatedAt
+  activations            Activation[]
+  auditLogs              AuditLog[]
+}
+
+model Activation {
+  id              String   @id @default(cuid())
+  licenseId       String
+  productId       String
+  hardwareId      String
+  machineName     String?
+  os              String?
+  lastHeartbeatAt DateTime @default(now())
+  createdAt       DateTime @default(now())
+  license         License  @relation(fields: [licenseId], references: [id], onDelete: Cascade)
+  product         Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([licenseId, productId, hardwareId])
+}
+
+model TrialRecord {
+  id         String   @id @default(cuid())
+  productId  String
+  hardwareId String
+  licenseId  String
+  createdAt  DateTime @default(now())
+  product    Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([productId, hardwareId])
+}
+
+model WebhookEvent {
+  id          String   @id @default(cuid())
+  provider    String
+  eventId     String
+  eventType   String
+  payload     Json
+  status      String   @default("processed")
+  processedAt DateTime @default(now())
+
+  @@unique([provider, eventId])
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  licenseId String?
+  action    String
+  actor     String
+  details   Json?
+  createdAt DateTime @default(now())
+  license   License? @relation(fields: [licenseId], references: [id], onDelete: SetNull)
+}
