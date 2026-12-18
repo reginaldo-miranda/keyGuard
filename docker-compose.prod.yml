@@ -1,0 +1,72 @@
+services:
+  keyguard-postgres:
+    image: postgres:16-alpine
+    container_name: keyguard-postgres
+    restart: unless-stopped
+    mem_limit: 256m
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-keyguard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-keyguard}
+    volumes:
+      - keyguard_prod_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-keyguard} -d ${POSTGRES_DB:-keyguard}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - keyguard_internal
+
+  keyguard-api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    container_name: keyguard-api
+    restart: unless-stopped
+    mem_limit: 256m
+    depends_on:
+      keyguard-postgres:
+        condition: service_healthy
+    environment:
+      PORT: 4000
+      DATABASE_URL: ${DATABASE_URL}
+      ADMIN_API_KEY: ${ADMIN_API_KEY}
+      ED25519_PRIVATE_KEY_B64: ${ED25519_PRIVATE_KEY_B64}
+      ED25519_PUBLIC_KEY_B64: ${ED25519_PUBLIC_KEY_B64}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      ASAAS_WEBHOOK_TOKEN: ${ASAAS_WEBHOOK_TOKEN:-}
+      MERCADOPAGO_WEBHOOK_SECRET: ${MERCADOPAGO_WEBHOOK_SECRET:-}
+    ports:
+      - "127.0.0.1:4005:4000"
+    networks:
+      - keyguard_internal
+      - erp_default
+
+  keyguard-admin:
+    build:
+      context: .
+      dockerfile: apps/admin/Dockerfile
+    container_name: keyguard-admin
+    restart: unless-stopped
+    mem_limit: 256m
+    depends_on:
+      - keyguard-api
+    environment:
+      PORT: 3000
+      API_INTERNAL_URL: ${API_INTERNAL_URL:-http://keyguard-api:4000}
+      ADMIN_API_KEY: ${ADMIN_API_KEY}
+    ports:
+      - "127.0.0.1:3005:3000"
+    networks:
+      - keyguard_internal
+      - erp_default
+
+networks:
+  keyguard_internal:
+    driver: bridge
+  erp_default:
+    external: true
+
+volumes:
+  keyguard_prod_pgdata:

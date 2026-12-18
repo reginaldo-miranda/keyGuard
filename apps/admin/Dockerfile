@@ -6,6 +6,7 @@ COPY apps/admin/package.json apps/admin/package.json
 RUN npm install --workspace=apps/admin
 
 COPY apps/admin apps/admin
+ENV NODE_OPTIONS="--max-old-space-size=768"
 RUN npm run build --workspace=apps/admin
 
 FROM node:22-alpine
