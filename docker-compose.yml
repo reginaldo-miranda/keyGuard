@@ -27,7 +27,7 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      PORT: ${API_PORT:-4000}
+      PORT: 4000
       DATABASE_URL: ${DATABASE_URL}
       ADMIN_API_KEY: ${ADMIN_API_KEY}
       ED25519_PRIVATE_KEY_B64: ${ED25519_PRIVATE_KEY_B64}
