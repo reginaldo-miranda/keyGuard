@@ -22,19 +22,23 @@ async function proxy(request: NextRequest, params: Promise<{ path: string[] }>) 
 
   const targetUrl = `${API_URL}/v1/admin/${path.join('/')}${request.nextUrl.search}`;
 
+  const headers: Record<string, string> = {
+    'x-admin-key': ADMIN_KEY,
+    'x-admin-actor': user.username,
+  };
+
   const init: RequestInit = {
     method: request.method,
-    headers: {
-      'Content-Type': 'application/json',
-      'x-admin-key': ADMIN_KEY,
-      'x-admin-actor': user.username,
-    },
+    headers,
     cache: 'no-store',
   };
 
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     const text = await request.text();
-    if (text) init.body = text;
+    if (text) {
+      headers['Content-Type'] = 'application/json';
+      init.body = text;
+    }
   }
 
   const res = await fetch(targetUrl, init);
