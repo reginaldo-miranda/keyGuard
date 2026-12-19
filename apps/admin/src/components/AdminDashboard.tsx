@@ -57,6 +57,18 @@ interface AuditLog {
   details?: Record<string, unknown>;
 }
 
+interface EmailConfig {
+  enabled: boolean;
+  host: string;
+  port: number;
+  secure: boolean;
+  username: string;
+  hasPassword: boolean;
+  fromName: string;
+  fromEmail: string;
+  recoveryEmail: string;
+}
+
 const cardStyle: React.CSSProperties = {
   background: '#131a26',
   border: '1px solid #243044',
@@ -93,7 +105,7 @@ const btnStyle: React.CSSProperties = {
 
 export function AdminDashboard({ initialUsername }: { initialUsername: string }) {
   const router = useRouter();
-  const [tab, setTab] = useState<'licenses' | 'products' | 'logs' | 'account'>('licenses');
+  const [tab, setTab] = useState<'licenses' | 'products' | 'logs' | 'email' | 'account'>('licenses');
   const [currentUsername, setCurrentUsername] = useState(initialUsername);
   const [overview, setOverview] = useState<Overview | null>(null);
   const [products, setProducts] = useState<Product[]>([]);
@@ -108,6 +120,27 @@ export function AdminDashboard({ initialUsername }: { initialUsername: string })
   const [customerName, setCustomerName] = useState('');
   const [planId, setPlanId] = useState('');
   const [daysValid, setDaysValid] = useState('365');
+  const [sendEmailOnCreate, setSendEmailOnCreate] = useState(true);
+  const [resendingId, setResendingId] = useState<string | null>(null);
+
+  // Form E-mail / SMTP
+  const [emailEnabled, setEmailEnabled] = useState(false);
+  const [smtpHost, setSmtpHost] = useState('');
+  const [smtpPort, setSmtpPort] = useState('587');
+  const [smtpSecure, setSmtpSecure] = useState(false);
+  const [smtpUser, setSmtpUser] = useState('');
+  const [smtpPassword, setSmtpPassword] = useState('');
+  const [showSmtpPassword, setShowSmtpPassword] = useState(false);
+  const [smtpHasPassword, setSmtpHasPassword] = useState(false);
+  const [fromName, setFromName] = useState('KeyGuard');
+  const [fromEmail, setFromEmail] = useState('');
+  const [recoveryEmail, setRecoveryEmail] = useState('');
+  const [emailSaving, setEmailSaving] = useState(false);
+  const [emailError, setEmailError] = useState('');
+  const [emailSuccess, setEmailSuccess] = useState('');
+  const [testEmailTo, setTestEmailTo] = useState('');
+  const [testEmailSending, setTestEmailSending] = useState(false);
+  const [testEmailStatus, setTestEmailStatus] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Form conta (usuário e senha)
   const [accountUsername, setAccountUsername] = useState(initialUsername);
@@ -139,12 +172,13 @@ export function AdminDashboard({ initialUsername }: { initialUsername: string })
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [ov, pr, pl, li, lg] = await Promise.all([
+      const [ov, pr, pl, li, lg, ec] = await Promise.all([
         fetchAdminJson('/api/admin/overview'),
         fetchAdminJson('/api/admin/products'),
         fetchAdminJson('/api/admin/plans'),
         fetchAdminJson('/api/admin/licenses'),
         fetchAdminJson('/api/admin/logs'),
+        fetchAdminJson('/api/admin/email/config'),
       ]);
       if (ov) setOverview(ov);
       if (Array.isArray(pr)) setProducts(pr);
@@ -156,6 +190,19 @@ export function AdminDashboard({ initialUsername }: { initialUsername: string })
       }
       if (Array.isArray(li)) setLicenses(li);
       if (Array.isArray(lg)) setLogs(lg);
+      if (ec && typeof ec === 'object' && 'host' in ec) {
+        const cfg = ec as EmailConfig;
+        setEmailEnabled(Boolean(cfg.enabled));
+        setSmtpHost(cfg.host || '');
+        setSmtpPort(String(cfg.port || 587));
+        setSmtpSecure(Boolean(cfg.secure));
+        setSmtpUser(cfg.username || '');
+        setSmtpHasPassword(Boolean(cfg.hasPassword));
+        setFromName(cfg.fromName || 'KeyGuard');
+        setFromEmail(cfg.fromEmail || '');
+        setRecoveryEmail(cfg.recoveryEmail || '');
+        setTestEmailTo((prev) => prev || cfg.recoveryEmail || cfg.fromEmail || '');
+      }
     } finally {
       setLoading(false);
     }
@@ -182,6 +229,7 @@ export function AdminDashboard({ initialUsername }: { initialUsername: string })
         customerName: customerName || undefined,
         planId,
         daysValid: daysValid ? Number(daysValid) : undefined,
+        sendEmail: sendEmailOnCreate,
       }),
     });
     if (res.status === 401) {
@@ -189,13 +237,128 @@ export function AdminDashboard({ initialUsername }: { initialUsername: string })
       return;
     }
     if (res.ok) {
+      const created = await res.json().catch(() => ({}));
       setCustomerEmail('');
       setCustomerName('');
-      setMessage('Licença gerada com sucesso!');
+      if (sendEmailOnCreate && created?.emailStatus) {
+        if (created.emailStatus.sent) {
+          setMessage('Licença gerada e enviada por e-mail para o cliente!');
+        } else {
+          setMessage(
+            `Licença gerada! (E-mail não enviado: ${created.emailStatus.reason || 'configure o SMTP'})`
+          );
+        }
+      } else {
+        setMessage('Licença gerada com sucesso!');
+      }
       await loadAll();
     } else {
       const err = await res.json().catch(() => ({}));
       setMessage(`Erro: ${err.error || 'Falha ao criar licença'}`);
+    }
+  }
+
+  async function handleResendLicenseEmail(lic: License) {
+    setMessage('');
+    setResendingId(lic.id);
+    try {
+      const res = await fetch(`/api/admin/licenses/${lic.id}/resend-email`, {
+        method: 'POST',
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setMessage(`E-mail da licença ${lic.key} reenviado para ${lic.customerEmail}!`);
+        await loadAll();
+      } else {
+        setMessage(`Erro ao reenviar e-mail: ${data.error || 'verifique o SMTP.'}`);
+      }
+    } finally {
+      setResendingId(null);
+    }
+  }
+
+  async function handleSaveEmailConfig(e: React.FormEvent) {
+    e.preventDefault();
+    setEmailError('');
+    setEmailSuccess('');
+    setEmailSaving(true);
+
+    try {
+      const res = await fetch('/api/admin/email/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: emailEnabled,
+          host: smtpHost.trim(),
+          port: Number(smtpPort) || 587,
+          secure: smtpSecure,
+          username: smtpUser.trim(),
+          password: smtpPassword.length > 0 ? smtpPassword : undefined,
+          fromName: fromName.trim() || 'KeyGuard',
+          fromEmail: fromEmail.trim(),
+          recoveryEmail: recoveryEmail.trim(),
+        }),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setEmailError(data.error || 'Erro ao salvar configurações de e-mail.');
+        return;
+      }
+      setSmtpPassword('');
+      setSmtpHasPassword(Boolean(data.hasPassword));
+      if (!testEmailTo) {
+        setTestEmailTo(data.recoveryEmail || data.fromEmail || '');
+      }
+      setEmailSuccess('Configurações de SMTP salvas com sucesso!');
+      await loadAll();
+    } catch {
+      setEmailError('Erro de conexão ao salvar configurações.');
+    } finally {
+      setEmailSaving(false);
+    }
+  }
+
+  async function handleSendTestEmail(e: React.FormEvent) {
+    e.preventDefault();
+    setTestEmailStatus(null);
+    setTestEmailSending(true);
+
+    try {
+      const res = await fetch('/api/admin/email/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          to: testEmailTo.trim() || undefined,
+        }),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setTestEmailStatus({
+          ok: false,
+          text: data.error || 'Falha ao enviar e-mail de teste.',
+        });
+        return;
+      }
+      setTestEmailStatus({
+        ok: true,
+        text: `E-mail de teste enviado para ${data.to}! Verifique sua caixa de entrada (e spam).`,
+      });
+    } catch {
+      setTestEmailStatus({ ok: false, text: 'Erro de conexão ao enviar teste.' });
+    } finally {
+      setTestEmailSending(false);
     }
   }
 
@@ -346,7 +509,7 @@ export function AdminDashboard({ initialUsername }: { initialUsername: string })
       )}
 
       <nav style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 20 }}>
-        {(['licenses', 'products', 'logs', 'account'] as const).map((t) => (
+        {(['licenses', 'products', 'logs', 'email', 'account'] as const).map((t) => (
           <button
             key={t}
             onClick={() => setTab(t)}
@@ -362,12 +525,16 @@ export function AdminDashboard({ initialUsername }: { initialUsername: string })
                 ? 'Produtos & Planos'
                 : t === 'logs'
                   ? 'Logs'
-                  : 'Conta'}
+                  : t === 'email'
+                    ? 'E-mail / SMTP'
+                    : 'Conta'}
           </button>
         ))}
       </nav>
 
-      {loading && tab !== 'account' && <p style={{ color: '#9ca3af' }}>Carregando...</p>}
+      {loading && tab !== 'account' && tab !== 'email' && (
+        <p style={{ color: '#9ca3af' }}>Carregando...</p>
+      )}
 
       {tab === 'licenses' && (
         <div style={{ display: 'grid', gap: 20 }}>
@@ -413,6 +580,25 @@ export function AdminDashboard({ initialUsername }: { initialUsername: string })
             <button type="submit" style={btnStyle}>
               Criar Licença
             </button>
+            <label
+              style={{
+                width: '100%',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                fontSize: 14,
+                color: '#d1d5db',
+                cursor: 'pointer',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={sendEmailOnCreate}
+                onChange={(e) => setSendEmailOnCreate(e.target.checked)}
+                style={{ width: 16, height: 16 }}
+              />
+              Enviar chave por e-mail para o cliente
+            </label>
             {message && (
               <span style={{ width: '100%', fontSize: 13, color: '#93c5fd' }}>{message}</span>
             )}
@@ -455,16 +641,31 @@ export function AdminDashboard({ initialUsername }: { initialUsername: string })
                         : ''}
                     </div>
                   </div>
-                  <button
-                    onClick={() => handleToggleStatus(lic)}
-                    style={{
-                      ...btnStyle,
-                      background: lic.status === 'REVOKED' ? '#059669' : '#dc2626',
-                      height: 38,
-                    }}
-                  >
-                    {lic.status === 'REVOKED' ? 'Reativar' : 'Revogar'}
-                  </button>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                    <button
+                      onClick={() => handleResendLicenseEmail(lic)}
+                      disabled={resendingId === lic.id}
+                      style={{
+                        ...btnStyle,
+                        background: '#1f2937',
+                        border: '1px solid #374151',
+                        height: 38,
+                        opacity: resendingId === lic.id ? 0.7 : 1,
+                      }}
+                    >
+                      {resendingId === lic.id ? 'Enviando...' : 'Reenviar e-mail'}
+                    </button>
+                    <button
+                      onClick={() => handleToggleStatus(lic)}
+                      style={{
+                        ...btnStyle,
+                        background: lic.status === 'REVOKED' ? '#059669' : '#dc2626',
+                        height: 38,
+                      }}
+                    >
+                      {lic.status === 'REVOKED' ? 'Reativar' : 'Revogar'}
+                    </button>
+                  </div>
                 </div>
 
                 {lic.activations.length > 0 && (
@@ -557,6 +758,302 @@ export function AdminDashboard({ initialUsername }: { initialUsername: string })
                 {new Date(lg.createdAt).toLocaleString('pt-BR')}
               </div>
             ))}
+          </div>
+        </div>
+      )}
+
+      {tab === 'email' && (
+        <div style={{ display: 'grid', gap: 16, maxWidth: 640 }}>
+          <div style={cardStyle}>
+            <h2 style={{ margin: '0 0 6px', fontSize: 18 }}>Configurações de E-mail (SMTP)</h2>
+            <p style={{ margin: '0 0 18px', fontSize: 14, color: '#9ca3af' }}>
+              Configure sua conta SMTP (ex.: <code>mail.netuno.com.br</code>, Locaweb ou Gmail com
+              Senha de App). A senha é salva criptografada no banco de dados.
+            </p>
+
+            <form onSubmit={handleSaveEmailConfig} style={{ display: 'grid', gap: 14 }}>
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  fontSize: 15,
+                  fontWeight: 600,
+                  color: '#f3f4f6',
+                  cursor: 'pointer',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={emailEnabled}
+                  onChange={(e) => setEmailEnabled(e.target.checked)}
+                  style={{ width: 18, height: 18 }}
+                />
+                Ativar envio de e-mail (SMTP)
+              </label>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+                <div>
+                  <label htmlFor="smtp-host" style={labelStyle}>
+                    Servidor SMTP
+                  </label>
+                  <input
+                    id="smtp-host"
+                    type="text"
+                    placeholder="mail.netuno.com.br ou smtp.gmail.com"
+                    spellCheck={false}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    value={smtpHost}
+                    onChange={(e) => setSmtpHost(e.target.value)}
+                    style={{ ...inputStyle, width: '100%' }}
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="smtp-port" style={labelStyle}>
+                    Porta
+                  </label>
+                  <input
+                    id="smtp-port"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    placeholder="587"
+                    value={smtpPort}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSmtpPort(val);
+                      if (val === '465') setSmtpSecure(true);
+                      if (val === '587') setSmtpSecure(false);
+                    }}
+                    style={{ ...inputStyle, width: '100%' }}
+                  />
+                </div>
+              </div>
+
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  fontSize: 14,
+                  color: '#d1d5db',
+                  cursor: 'pointer',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={smtpSecure}
+                  onChange={(e) => setSmtpSecure(e.target.checked)}
+                  style={{ width: 16, height: 16 }}
+                />
+                Usar SSL/TLS direto (marque para porta 465; desmarque para 587 STARTTLS)
+              </label>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+                <div>
+                  <label htmlFor="smtp-user" style={labelStyle}>
+                    Usuário SMTP
+                  </label>
+                  <input
+                    id="smtp-user"
+                    type="text"
+                    autoComplete="off"
+                    spellCheck={false}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    placeholder="suporte@netuno.com.br"
+                    value={smtpUser}
+                    onChange={(e) => setSmtpUser(e.target.value)}
+                    style={{ ...inputStyle, width: '100%' }}
+                  />
+                </div>
+
+                <div>
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      marginBottom: 6,
+                    }}
+                  >
+                    <label htmlFor="smtp-password" style={{ ...labelStyle, marginBottom: 0 }}>
+                      Senha SMTP
+                    </label>
+                    <button
+                      type="button"
+                      aria-pressed={showSmtpPassword}
+                      onClick={() => setShowSmtpPassword((prev) => !prev)}
+                      style={{
+                        background: 'transparent',
+                        border: 'none',
+                        color: '#60a5fa',
+                        fontSize: 13,
+                        padding: '2px 4px',
+                      }}
+                    >
+                      {showSmtpPassword ? 'Ocultar' : 'Mostrar'}
+                    </button>
+                  </div>
+                  <input
+                    id="smtp-password"
+                    type={showSmtpPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    placeholder={
+                      smtpHasPassword ? 'Senha salva ✓ — deixe em branco para manter' : 'Senha da conta ou Senha de App'
+                    }
+                    value={smtpPassword}
+                    onChange={(e) => setSmtpPassword(e.target.value)}
+                    style={{ ...inputStyle, width: '100%' }}
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+                <div>
+                  <label htmlFor="smtp-from-name" style={labelStyle}>
+                    Nome do remetente
+                  </label>
+                  <input
+                    id="smtp-from-name"
+                    type="text"
+                    placeholder="KeyGuard"
+                    value={fromName}
+                    onChange={(e) => setFromName(e.target.value)}
+                    style={{ ...inputStyle, width: '100%' }}
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="smtp-from-email" style={labelStyle}>
+                    E-mail remetente
+                  </label>
+                  <input
+                    id="smtp-from-email"
+                    type="email"
+                    placeholder="suporte@netuno.com.br"
+                    spellCheck={false}
+                    value={fromEmail}
+                    onChange={(e) => setFromEmail(e.target.value)}
+                    style={{ ...inputStyle, width: '100%' }}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="smtp-recovery-email" style={labelStyle}>
+                  E-mail de recuperação do Admin
+                </label>
+                <input
+                  id="smtp-recovery-email"
+                  type="email"
+                  placeholder="seuemail@netuno.com.br"
+                  spellCheck={false}
+                  value={recoveryEmail}
+                  onChange={(e) => setRecoveryEmail(e.target.value)}
+                  style={{ ...inputStyle, width: '100%' }}
+                />
+                <div style={{ fontSize: 12, color: '#9ca3af', marginTop: 4 }}>
+                  Recebe o código de 6 dígitos quando você clicar em &ldquo;Esqueci minha senha&rdquo;.
+                </div>
+              </div>
+
+              {emailError && (
+                <div
+                  role="alert"
+                  style={{
+                    background: '#450a0a',
+                    border: '1px solid #991b1b',
+                    color: '#fecaca',
+                    borderRadius: 6,
+                    padding: '10px 12px',
+                    fontSize: 14,
+                  }}
+                >
+                  {emailError}
+                </div>
+              )}
+
+              {emailSuccess && (
+                <div
+                  role="status"
+                  style={{
+                    background: '#064e3b',
+                    border: '1px solid #047857',
+                    color: '#d1fae5',
+                    borderRadius: 6,
+                    padding: '10px 12px',
+                    fontSize: 14,
+                  }}
+                >
+                  {emailSuccess}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={emailSaving}
+                style={{
+                  ...btnStyle,
+                  padding: '12px 16px',
+                  fontSize: 15,
+                  opacity: emailSaving ? 0.8 : 1,
+                }}
+              >
+                {emailSaving ? 'Salvando...' : 'Salvar configurações'}
+              </button>
+            </form>
+          </div>
+
+          <div style={cardStyle}>
+            <h2 style={{ margin: '0 0 6px', fontSize: 17 }}>Testar envio de e-mail</h2>
+            <p style={{ margin: '0 0 14px', fontSize: 14, color: '#9ca3af' }}>
+              Salve as configurações acima primeiro e envie um teste para confirmar a conexão SMTP.
+            </p>
+            <form
+              onSubmit={handleSendTestEmail}
+              style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}
+            >
+              <input
+                type="email"
+                required
+                placeholder="destino@exemplo.com.br"
+                value={testEmailTo}
+                onChange={(e) => setTestEmailTo(e.target.value)}
+                style={{ ...inputStyle, flex: '1 1 240px' }}
+              />
+              <button
+                type="submit"
+                disabled={testEmailSending}
+                style={{
+                  ...btnStyle,
+                  background: '#059669',
+                  padding: '11px 16px',
+                  opacity: testEmailSending ? 0.8 : 1,
+                }}
+              >
+                {testEmailSending ? 'Enviando teste...' : 'Enviar e-mail de teste'}
+              </button>
+            </form>
+
+            {testEmailStatus && (
+              <div
+                role={testEmailStatus.ok ? 'status' : 'alert'}
+                style={{
+                  marginTop: 12,
+                  background: testEmailStatus.ok ? '#064e3b' : '#450a0a',
+                  border: `1px solid ${testEmailStatus.ok ? '#047857' : '#991b1b'}`,
+                  color: testEmailStatus.ok ? '#d1fae5' : '#fecaca',
+                  borderRadius: 6,
+                  padding: '10px 12px',
+                  fontSize: 14,
+                }}
+              >
+                {testEmailStatus.text}
+              </div>
+            )}
           </div>
         </div>
       )}

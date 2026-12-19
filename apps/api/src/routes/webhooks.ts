@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { prisma } from '../lib/prisma';
 import { generateLicenseKey } from '../lib/crypto';
+import { getRawEmailConfig, sendLicenseEmail } from '../lib/mailer';
 
 type NormalizedAction = 'activate_or_renew' | 'mark_past_due' | 'revoke' | 'ignore';
 
@@ -27,6 +28,17 @@ async function processNormalizedWebhook(
   if (existing) {
     return { ok: true, idempotent: true };
   }
+
+  let createdLicenseForEmail: {
+    id: string;
+    to: string;
+    customerName?: string | null;
+    licenseKey: string;
+    planName: string;
+    products: string[];
+    expiresAt: Date | null;
+    maxActivations: number;
+  } | null = null;
 
   await prisma.$transaction(async (tx) => {
     await tx.webhookEvent.create({
@@ -66,8 +78,14 @@ async function processNormalizedWebhook(
       } else if (normalized.customerEmail) {
         const plan =
           (normalized.planSlug
-            ? await tx.plan.findUnique({ where: { slug: normalized.planSlug } })
-            : null) || (await tx.plan.findFirst());
+            ? await tx.plan.findUnique({
+                where: { slug: normalized.planSlug },
+                include: { products: { include: { product: true } } },
+              })
+            : null) ||
+          (await tx.plan.findFirst({
+            include: { products: { include: { product: true } } },
+          }));
 
         if (plan) {
           const created = await tx.license.create({
@@ -90,6 +108,16 @@ async function processNormalizedWebhook(
               details: { eventId: normalized.eventId },
             },
           });
+          createdLicenseForEmail = {
+            id: created.id,
+            to: created.customerEmail,
+            customerName: created.customerName,
+            licenseKey: created.key,
+            planName: plan.name,
+            products: plan.products.map((pp) => pp.product.name),
+            expiresAt: created.expiresAt,
+            maxActivations: plan.maxActivations,
+          };
         }
       }
     } else if (existingLicense && normalized.action === 'mark_past_due') {
@@ -104,6 +132,52 @@ async function processNormalizedWebhook(
       });
     }
   });
+
+  if (createdLicenseForEmail !== null) {
+    const emailPayload: {
+      id: string;
+      to: string;
+      customerName?: string | null;
+      licenseKey: string;
+      planName: string;
+      products: string[];
+      expiresAt: Date | null;
+      maxActivations: number;
+    } = createdLicenseForEmail;
+    try {
+      const cfg = await getRawEmailConfig();
+      const result = await sendLicenseEmail({
+        to: emailPayload.to,
+        customerName: emailPayload.customerName,
+        licenseKey: emailPayload.licenseKey,
+        planName: emailPayload.planName,
+        products: emailPayload.products,
+        expiresAt: emailPayload.expiresAt,
+        maxActivations: emailPayload.maxActivations,
+      });
+      if (result.sent) {
+        await prisma.auditLog.create({
+          data: {
+            licenseId: emailPayload.id,
+            action: 'WEBHOOK_LICENSE_EMAIL_SENT',
+            actor: provider,
+            details: { to: emailPayload.to },
+          },
+        });
+      } else if (cfg?.enabled) {
+        await prisma.auditLog.create({
+          data: {
+            licenseId: emailPayload.id,
+            action: 'WEBHOOK_LICENSE_EMAIL_FAILED',
+            actor: provider,
+            details: { to: emailPayload.to, reason: result.reason },
+          },
+        });
+      }
+    } catch {
+      // Nunca falhar o retorno do webhook por erro de e-mail.
+    }
+  }
 
   return { ok: true, idempotent: false };
 }

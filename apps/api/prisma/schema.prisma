@@ -121,3 +121,27 @@ model AdminUser {
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 }
+
+model EmailConfig {
+  id            String   @id @default("default")
+  enabled       Boolean  @default(false)
+  host          String   @default("")
+  port          Int      @default(587)
+  secure        Boolean  @default(false)
+  username      String   @default("")
+  passwordEnc   String   @default("")
+  fromName      String   @default("KeyGuard")
+  fromEmail     String   @default("")
+  recoveryEmail String   @default("")
+  updatedAt     DateTime @updatedAt
+}
+
+model PasswordResetCode {
+  id        String    @id @default(cuid())
+  userId    String
+  codeHash  String
+  attempts  Int       @default(0)
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+}

@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma';
@@ -8,6 +9,17 @@ import {
   verifyAdminSession,
   verifyPassword,
 } from '../lib/adminAuth';
+import {
+  encryptSecret,
+  getPublicEmailConfig,
+  getRawEmailConfig,
+  hashResetCode,
+  maskEmail,
+  sendLicenseEmail,
+  sendPasswordResetCodeEmail,
+  sendTestEmail,
+  verifyResetCode,
+} from '../lib/mailer';
 
 function getActor(request: FastifyRequest): string {
   const header = request.headers['x-admin-actor'];
@@ -43,6 +55,34 @@ const updateCredentialsSchema = z.object({
     .optional(),
 });
 
+const forgotPasswordSchema = z.object({
+  identifier: z.string().trim().min(1, 'Informe seu usuário ou e-mail de recuperação.'),
+});
+
+const resetPasswordSchema = z.object({
+  code: z.string().trim().regex(/^\d{6}$/, 'Informe o código de 6 dígitos.'),
+  newPassword: z
+    .string()
+    .min(8, 'Nova senha deve ter ao menos 8 caracteres.')
+    .max(128, 'Nova senha deve ter no máximo 128 caracteres.'),
+});
+
+const emailConfigSchema = z.object({
+  enabled: z.boolean(),
+  host: z.string().trim().max(255).default(''),
+  port: z.number().int().min(1).max(65535).default(587),
+  secure: z.boolean().default(false),
+  username: z.string().trim().max(255).default(''),
+  password: z.string().max(255).optional(),
+  fromName: z.string().trim().max(120).default('KeyGuard'),
+  fromEmail: z.string().trim().max(255).default(''),
+  recoveryEmail: z.string().trim().max(255).default(''),
+});
+
+const testEmailSchema = z.object({
+  to: z.string().trim().email('Informe um e-mail válido para o teste.').optional(),
+});
+
 const createProductSchema = z.object({
   slug: z.string().min(2).regex(/^[a-z0-9-]+$/),
   name: z.string().min(2),
@@ -65,6 +105,7 @@ const createLicenseSchema = z.object({
   planId: z.string().min(1),
   status: z.enum(['ACTIVE', 'TRIAL', 'PAST_DUE', 'REVOKED', 'EXPIRED']).default('ACTIVE'),
   daysValid: z.number().int().min(1).optional(),
+  sendEmail: z.boolean().optional().default(true),
 });
 
 const updateLicenseSchema = z.object({
@@ -216,6 +257,267 @@ export async function adminRoutes(app: FastifyInstance) {
     };
   });
 
+  app.post('/auth/forgot-password', async (request, reply) => {
+    const parsed = forgotPasswordSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: parsed.error.issues[0]?.message || 'Dados inválidos.',
+      });
+    }
+
+    const cfg = await getRawEmailConfig();
+    if (!cfg || !cfg.enabled || !cfg.host || !cfg.fromEmail || !cfg.recoveryEmail) {
+      return reply.code(400).send({
+        error: 'Recuperação por e-mail ainda não está configurada no painel.',
+      });
+    }
+
+    const user = await prisma.adminUser.findFirst();
+    if (!user) {
+      return reply.code(400).send({ error: 'Administrador não encontrado.' });
+    }
+
+    const recent = await prisma.passwordResetCode.findFirst({
+      where: {
+        userId: user.id,
+        createdAt: { gt: new Date(Date.now() - 60_000) },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (recent) {
+      return reply.code(429).send({
+        error: 'Aguarde 1 minuto antes de solicitar outro código.',
+      });
+    }
+
+    const idLower = parsed.data.identifier.toLowerCase();
+    const matches =
+      idLower === user.username.toLowerCase() ||
+      idLower === cfg.recoveryEmail.toLowerCase();
+
+    if (!matches) {
+      return {
+        ok: true,
+        message:
+          'Se os dados estiverem corretos, enviamos um código de 6 dígitos para o e-mail de recuperação.',
+      };
+    }
+
+    await prisma.passwordResetCode.updateMany({
+      where: { userId: user.id, usedAt: null },
+      data: { usedAt: new Date() },
+    });
+
+    const code = crypto.randomInt(0, 1_000_000).toString().padStart(6, '0');
+    const created = await prisma.passwordResetCode.create({
+      data: {
+        userId: user.id,
+        codeHash: hashResetCode(code),
+        expiresAt: new Date(Date.now() + 15 * 60 * 1000),
+      },
+    });
+
+    const result = await sendPasswordResetCodeEmail({
+      to: cfg.recoveryEmail,
+      username: user.username,
+      code,
+    });
+
+    if (!result.sent) {
+      await prisma.passwordResetCode.update({
+        where: { id: created.id },
+        data: { usedAt: new Date() },
+      });
+      return reply.code(502).send({
+        error: `Falha ao enviar e-mail: ${result.reason || 'verifique o SMTP.'}`,
+      });
+    }
+
+    await prisma.auditLog.create({
+      data: {
+        action: 'ADMIN_PASSWORD_RESET_REQUESTED',
+        actor: user.username,
+      },
+    });
+
+    return {
+      ok: true,
+      message: `Código de 6 dígitos enviado para ${maskEmail(cfg.recoveryEmail)} (válido por 15 minutos).`,
+    };
+  });
+
+  app.post('/auth/reset-password', async (request, reply) => {
+    const parsed = resetPasswordSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: parsed.error.issues[0]?.message || 'Dados inválidos.',
+      });
+    }
+
+    const record = await prisma.passwordResetCode.findFirst({
+      where: {
+        usedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (!record || record.attempts >= 5) {
+      return reply.code(400).send({
+        error: 'Código inválido ou expirado. Solicite um novo código.',
+      });
+    }
+
+    if (!verifyResetCode(parsed.data.code, record.codeHash)) {
+      await prisma.passwordResetCode.update({
+        where: { id: record.id },
+        data: { attempts: { increment: 1 } },
+      });
+      return reply.code(400).send({
+        error: 'Código incorreto. Verifique o e-mail e tente novamente.',
+      });
+    }
+
+    const passwordHash = await hashPassword(parsed.data.newPassword);
+    const updated = await prisma.$transaction(async (tx) => {
+      await tx.passwordResetCode.update({
+        where: { id: record.id },
+        data: { usedAt: new Date() },
+      });
+
+      const user = await tx.adminUser.update({
+        where: { id: record.userId },
+        data: {
+          passwordHash,
+          tokenVersion: { increment: 1 },
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          action: 'ADMIN_PASSWORD_RESET_COMPLETED',
+          actor: user.username,
+        },
+      });
+
+      return user;
+    });
+
+    return { ok: true, username: updated.username };
+  });
+
+  app.get('/email/config', async () => {
+    return getPublicEmailConfig();
+  });
+
+  app.put('/email/config', async (request, reply) => {
+    const parsed = emailConfigSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: parsed.error.issues[0]?.message || 'Dados de e-mail inválidos.',
+      });
+    }
+
+    const data = parsed.data;
+    if (data.enabled) {
+      if (!data.host) {
+        return reply.code(400).send({ error: 'Informe o servidor SMTP.' });
+      }
+      if (!z.string().email().safeParse(data.fromEmail).success) {
+        return reply.code(400).send({ error: 'Informe um e-mail remetente válido.' });
+      }
+    } else if (data.fromEmail && !z.string().email().safeParse(data.fromEmail).success) {
+      return reply.code(400).send({ error: 'E-mail remetente inválido.' });
+    }
+
+    if (data.recoveryEmail && !z.string().email().safeParse(data.recoveryEmail).success) {
+      return reply.code(400).send({ error: 'E-mail de recuperação inválido.' });
+    }
+
+    const existing = await getRawEmailConfig();
+    const passwordEnc =
+      data.password && data.password.length > 0
+        ? encryptSecret(data.password)
+        : existing?.passwordEnc || '';
+
+    await prisma.emailConfig.upsert({
+      where: { id: 'default' },
+      create: {
+        id: 'default',
+        enabled: data.enabled,
+        host: data.host,
+        port: data.port,
+        secure: data.secure,
+        username: data.username,
+        passwordEnc,
+        fromName: data.fromName || 'KeyGuard',
+        fromEmail: data.fromEmail,
+        recoveryEmail: data.recoveryEmail,
+      },
+      update: {
+        enabled: data.enabled,
+        host: data.host,
+        port: data.port,
+        secure: data.secure,
+        username: data.username,
+        passwordEnc,
+        fromName: data.fromName || 'KeyGuard',
+        fromEmail: data.fromEmail,
+        recoveryEmail: data.recoveryEmail,
+      },
+    });
+
+    await prisma.auditLog.create({
+      data: {
+        action: 'EMAIL_CONFIG_UPDATED',
+        actor: getActor(request),
+        details: {
+          enabled: data.enabled,
+          host: data.host,
+          port: data.port,
+          secure: data.secure,
+          passwordUpdated: Boolean(data.password && data.password.length > 0),
+        },
+      },
+    });
+
+    return getPublicEmailConfig();
+  });
+
+  app.post('/email/test', async (request, reply) => {
+    const parsed = testEmailSchema.safeParse(request.body || {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: parsed.error.issues[0]?.message || 'E-mail de destino inválido.',
+      });
+    }
+
+    const cfg = await getRawEmailConfig();
+    const target = parsed.data.to || cfg?.recoveryEmail || cfg?.fromEmail || '';
+    if (!target) {
+      return reply.code(400).send({
+        error: 'Informe um e-mail de destino para o teste.',
+      });
+    }
+
+    const result = await sendTestEmail(target);
+    if (!result.sent) {
+      return reply.code(502).send({
+        error: result.reason || 'Falha ao enviar e-mail de teste.',
+      });
+    }
+
+    await prisma.auditLog.create({
+      data: {
+        action: 'EMAIL_TEST_SENT',
+        actor: getActor(request),
+        details: { to: target },
+      },
+    });
+
+    return { ok: true, to: target };
+  });
+
   app.get('/overview', async () => {
     const [totalLicenses, activeLicenses, trialLicenses, totalActivations, totalProducts] =
       await Promise.all([
@@ -303,7 +605,7 @@ export async function adminRoutes(app: FastifyInstance) {
         expiresAt,
       },
       include: {
-        plan: true,
+        plan: { include: { products: { include: { product: true } } } },
         activations: true,
       },
     });
@@ -317,7 +619,91 @@ export async function adminRoutes(app: FastifyInstance) {
       },
     });
 
-    return reply.code(201).send(license);
+    let emailStatus: { sent: boolean; reason?: string } | null = null;
+    if (body.sendEmail) {
+      const cfg = await getRawEmailConfig();
+      const emailResult = await sendLicenseEmail({
+        to: license.customerEmail,
+        customerName: license.customerName,
+        licenseKey: license.key,
+        planName: license.plan.name,
+        products: license.plan.products.map((pp) => pp.product.name),
+        expiresAt: license.expiresAt,
+        maxActivations: license.plan.maxActivations,
+      });
+      emailStatus = emailResult;
+
+      if (emailResult.sent) {
+        await prisma.auditLog.create({
+          data: {
+            licenseId: license.id,
+            action: 'LICENSE_EMAIL_SENT',
+            actor: getActor(request),
+            details: { to: license.customerEmail },
+          },
+        });
+      } else if (cfg?.enabled) {
+        await prisma.auditLog.create({
+          data: {
+            licenseId: license.id,
+            action: 'LICENSE_EMAIL_FAILED',
+            actor: getActor(request),
+            details: { to: license.customerEmail, reason: emailResult.reason },
+          },
+        });
+      }
+    }
+
+    return reply.code(201).send({ ...license, emailStatus });
+  });
+
+  app.post('/licenses/:id/resend-email', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const license = await prisma.license.findUnique({
+      where: { id },
+      include: {
+        plan: { include: { products: { include: { product: true } } } },
+      },
+    });
+
+    if (!license) {
+      return reply.code(404).send({ error: 'Licença não encontrada.' });
+    }
+
+    const emailResult = await sendLicenseEmail({
+      to: license.customerEmail,
+      customerName: license.customerName,
+      licenseKey: license.key,
+      planName: license.plan.name,
+      products: license.plan.products.map((pp) => pp.product.name),
+      expiresAt: license.expiresAt,
+      maxActivations: license.plan.maxActivations,
+    });
+
+    if (!emailResult.sent) {
+      await prisma.auditLog.create({
+        data: {
+          licenseId: license.id,
+          action: 'LICENSE_EMAIL_FAILED',
+          actor: getActor(request),
+          details: { to: license.customerEmail, reason: emailResult.reason },
+        },
+      });
+      return reply.code(502).send({
+        error: emailResult.reason || 'Não foi possível enviar o e-mail.',
+      });
+    }
+
+    await prisma.auditLog.create({
+      data: {
+        licenseId: license.id,
+        action: 'LICENSE_EMAIL_RESENT',
+        actor: getActor(request),
+        details: { to: license.customerEmail },
+      },
+    });
+
+    return { ok: true, to: license.customerEmail };
   });
 
   app.patch('/licenses/:id', async (request) => {
