@@ -1,7 +1,47 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma';
 import { generateLicenseKey } from '../lib/crypto';
+import {
+  hashPassword,
+  signAdminSession,
+  verifyAdminSession,
+  verifyPassword,
+} from '../lib/adminAuth';
+
+function getActor(request: FastifyRequest): string {
+  const header = request.headers['x-admin-actor'];
+  if (typeof header === 'string' && header.trim().length > 0) {
+    return header.trim();
+  }
+  return 'admin';
+}
+
+const loginSchema = z.object({
+  username: z.string().trim().min(1, 'Informe o usuário.'),
+  password: z.string().min(1, 'Informe a senha.'),
+});
+
+const verifySchema = z.object({
+  token: z.string().min(1),
+});
+
+const updateCredentialsSchema = z.object({
+  token: z.string().min(1),
+  currentPassword: z.string().min(1, 'Informe a senha atual.'),
+  newUsername: z
+    .string()
+    .trim()
+    .min(3, 'Usuário deve ter ao menos 3 caracteres.')
+    .max(50, 'Usuário deve ter no máximo 50 caracteres.')
+    .regex(/^[a-zA-Z0-9._@-]+$/, 'Usuário só pode conter letras, números e . _ @ -')
+    .optional(),
+  newPassword: z
+    .string()
+    .min(8, 'Nova senha deve ter ao menos 8 caracteres.')
+    .max(128, 'Nova senha deve ter no máximo 128 caracteres.')
+    .optional(),
+});
 
 const createProductSchema = z.object({
   slug: z.string().min(2).regex(/^[a-z0-9-]+$/),
@@ -40,6 +80,140 @@ export async function adminRoutes(app: FastifyInstance) {
     if (!adminKey || provided !== adminKey) {
       return reply.code(401).send({ error: 'Não autorizado.' });
     }
+  });
+
+  app.post('/auth/login', async (request, reply) => {
+    const parsed = loginSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: parsed.error.issues[0]?.message || 'Dados inválidos.',
+      });
+    }
+
+    const { username, password } = parsed.data;
+    const user = await prisma.adminUser.findUnique({
+      where: { username: username.toLowerCase() },
+    });
+
+    const valid = user ? await verifyPassword(password, user.passwordHash) : false;
+    if (!user || !valid) {
+      return reply.code(401).send({ error: 'Usuário ou senha inválidos.' });
+    }
+
+    const token = await signAdminSession({
+      sub: user.id,
+      username: user.username,
+      ver: user.tokenVersion,
+    });
+
+    await prisma.auditLog.create({
+      data: {
+        action: 'ADMIN_LOGIN',
+        actor: user.username,
+      },
+    });
+
+    return {
+      token,
+      user: { id: user.id, username: user.username },
+    };
+  });
+
+  app.post('/auth/verify', async (request, reply) => {
+    const parsed = verifySchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(401).send({ valid: false });
+    }
+
+    const payload = await verifyAdminSession(parsed.data.token);
+    if (!payload) {
+      return reply.code(401).send({ valid: false });
+    }
+
+    const user = await prisma.adminUser.findUnique({
+      where: { id: payload.sub },
+    });
+
+    if (!user || user.tokenVersion !== payload.ver) {
+      return reply.code(401).send({ valid: false });
+    }
+
+    return {
+      valid: true,
+      user: { id: user.id, username: user.username },
+    };
+  });
+
+  app.patch('/auth/credentials', async (request, reply) => {
+    const parsed = updateCredentialsSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: parsed.error.issues[0]?.message || 'Dados inválidos.',
+      });
+    }
+
+    const { token, currentPassword, newUsername, newPassword } = parsed.data;
+    const payload = await verifyAdminSession(token);
+    if (!payload) {
+      return reply.code(401).send({ error: 'Sessão inválida ou expirada.' });
+    }
+
+    const user = await prisma.adminUser.findUnique({
+      where: { id: payload.sub },
+    });
+    if (!user || user.tokenVersion !== payload.ver) {
+      return reply.code(401).send({ error: 'Sessão inválida ou expirada.' });
+    }
+
+    const currentValid = await verifyPassword(currentPassword, user.passwordHash);
+    if (!currentValid) {
+      return reply.code(400).send({ error: 'Senha atual incorreta.' });
+    }
+
+    const targetUsername = newUsername ? newUsername.toLowerCase() : user.username;
+    const usernameChanged = targetUsername !== user.username;
+    const passwordChanged = Boolean(newPassword);
+
+    if (!usernameChanged && !passwordChanged) {
+      return reply.code(400).send({ error: 'Informe um novo usuário ou uma nova senha.' });
+    }
+
+    if (usernameChanged) {
+      const conflict = await prisma.adminUser.findUnique({
+        where: { username: targetUsername },
+      });
+      if (conflict && conflict.id !== user.id) {
+        return reply.code(409).send({ error: 'Este usuário já está em uso.' });
+      }
+    }
+
+    const updated = await prisma.adminUser.update({
+      where: { id: user.id },
+      data: {
+        username: targetUsername,
+        ...(newPassword ? { passwordHash: await hashPassword(newPassword) } : {}),
+        tokenVersion: { increment: 1 },
+      },
+    });
+
+    const newToken = await signAdminSession({
+      sub: updated.id,
+      username: updated.username,
+      ver: updated.tokenVersion,
+    });
+
+    await prisma.auditLog.create({
+      data: {
+        action: 'ADMIN_CREDENTIALS_UPDATED',
+        actor: updated.username,
+        details: { usernameChanged, passwordChanged },
+      },
+    });
+
+    return {
+      token: newToken,
+      user: { id: updated.id, username: updated.username },
+    };
   });
 
   app.get('/overview', async () => {
@@ -138,7 +312,7 @@ export async function adminRoutes(app: FastifyInstance) {
       data: {
         licenseId: license.id,
         action: 'LICENSE_CREATED_ADMIN',
-        actor: 'admin',
+        actor: getActor(request),
         details: { customerEmail: body.customerEmail, planId: body.planId },
       },
     });
@@ -165,7 +339,7 @@ export async function adminRoutes(app: FastifyInstance) {
       data: {
         licenseId: id,
         action: 'LICENSE_UPDATED_ADMIN',
-        actor: 'admin',
+        actor: getActor(request),
         details: body,
       },
     });
@@ -181,7 +355,7 @@ export async function adminRoutes(app: FastifyInstance) {
       data: {
         licenseId: activation.licenseId,
         action: 'ACTIVATION_REVOKED_ADMIN',
-        actor: 'admin',
+        actor: getActor(request),
         details: { hardwareId: activation.hardwareId },
       },
     });

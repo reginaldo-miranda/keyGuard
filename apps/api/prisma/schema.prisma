@@ -112,3 +112,12 @@ model AuditLog {
   createdAt DateTime @default(now())
   license   License? @relation(fields: [licenseId], references: [id], onDelete: SetNull)
 }
+
+model AdminUser {
+  id           String   @id @default(cuid())
+  username     String   @unique
+  passwordHash String
+  tokenVersion Int      @default(1)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}

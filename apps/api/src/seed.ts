@@ -1,6 +1,27 @@
 import { prisma } from './lib/prisma';
+import { hashPassword } from './lib/adminAuth';
+
+export async function ensureAdminUserSeed(): Promise<void> {
+  const adminCount = await prisma.adminUser.count();
+  if (adminCount > 0) return;
+
+  const username = (process.env.ADMIN_INITIAL_USERNAME || 'admin').trim().toLowerCase();
+  const password = process.env.ADMIN_INITIAL_PASSWORD || 'admin123456';
+  const passwordHash = await hashPassword(password);
+
+  await prisma.adminUser.create({
+    data: {
+      username,
+      passwordHash,
+    },
+  });
+
+  console.log(`[KeyGuard] Usuário administrador inicial criado: ${username}`);
+}
 
 export async function ensureInitialSeed(): Promise<void> {
+  await ensureAdminUserSeed();
+
   const productCount = await prisma.product.count();
   if (productCount > 0) return;
 

@@ -1,10 +1,25 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { SESSION_COOKIE_NAME, verifySessionToken } from '@/lib/session';
 
 const API_URL = process.env.API_INTERNAL_URL || 'http://api:4000';
 const ADMIN_KEY = process.env.ADMIN_API_KEY || '';
 
 async function proxy(request: NextRequest, params: Promise<{ path: string[] }>) {
   const { path } = await params;
+
+  if (path[0] === 'auth') {
+    return NextResponse.json({ error: 'Rota proibida.' }, { status: 403 });
+  }
+
+  const token = request.cookies.get(SESSION_COOKIE_NAME)?.value;
+  const user = await verifySessionToken(token);
+  if (!user) {
+    return NextResponse.json(
+      { error: 'Sessão expirada ou não autenticada.' },
+      { status: 401 }
+    );
+  }
+
   const targetUrl = `${API_URL}/v1/admin/${path.join('/')}${request.nextUrl.search}`;
 
   const init: RequestInit = {
@@ -12,6 +27,7 @@ async function proxy(request: NextRequest, params: Promise<{ path: string[] }>) 
     headers: {
       'Content-Type': 'application/json',
       'x-admin-key': ADMIN_KEY,
+      'x-admin-actor': user.username,
     },
     cache: 'no-store',
   };
