@@ -265,3 +265,65 @@ export async function sendLicenseEmail(opts: {
 
   return sendEmail({ to: opts.to, subject, text, html });
 }
+
+export async function sendLicenseRequestSupportEmail(opts: {
+  to: string;
+  productSlug: string;
+  productName: string;
+  companyName: string;
+  contactEmail?: string;
+  contactPhone?: string;
+  notes?: string;
+  hardwareId: string;
+  machineName?: string;
+  os?: string;
+}): Promise<SendEmailResult> {
+  const safeProduct = escapeHtml(opts.productName);
+  const safeSlug = escapeHtml(opts.productSlug);
+  const safeCompany = escapeHtml(opts.companyName);
+  const safeEmail = escapeHtml(opts.contactEmail || '—');
+  const safePhone = escapeHtml(opts.contactPhone || '—');
+  const safeNotes = escapeHtml(opts.notes || '');
+  const safeHw = escapeHtml(opts.hardwareId);
+  const safeMachine = escapeHtml(opts.machineName || '—');
+  const safeOs = escapeHtml(opts.os || '—');
+
+  const subject = `KeyGuard — Pedido de licença (${opts.productName}) — ${opts.companyName}`;
+  const textLines = [
+    `Novo pedido de licença recebido pelo KeyGuard.`,
+    '',
+    `Produto: ${opts.productName} (${opts.productSlug})`,
+    `Empresa / Cliente: ${opts.companyName}`,
+    `E-mail: ${opts.contactEmail || '—'}`,
+    `Telefone / WhatsApp: ${opts.contactPhone || '—'}`,
+    ...(opts.notes ? [`Observações: ${opts.notes}`] : []),
+    '',
+    `Máquina: ${opts.machineName || '—'}`,
+    `Sistema Operacional: ${opts.os || '—'}`,
+    `Hardware ID: ${opts.hardwareId}`,
+    '',
+    'Gere a licença no painel KeyGuard Admin e envie o código KG-... para o cliente.',
+  ];
+
+  const html = `
+    <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:560px;margin:0 auto;padding:24px;background:#0b0f17;color:#e5e7eb;border-radius:12px;">
+      <h2 style="margin:0 0 12px;color:#60a5fa;">Novo pedido de licença</h2>
+      <p style="margin:0 0 16px;line-height:1.5;">Um cliente solicitou ativação para <strong>${safeProduct}</strong>.</p>
+      <div style="background:#131a26;border:1px solid #243044;border-radius:10px;padding:14px 16px;font-size:14px;line-height:1.7;margin-bottom:14px;">
+        <div><strong>Produto:</strong> ${safeProduct} (<code>${safeSlug}</code>)</div>
+        <div><strong>Empresa / Cliente:</strong> ${safeCompany}</div>
+        <div><strong>E-mail:</strong> ${safeEmail}</div>
+        <div><strong>Telefone / WhatsApp:</strong> ${safePhone}</div>
+        ${safeNotes ? `<div><strong>Observações:</strong> ${safeNotes}</div>` : ''}
+      </div>
+      <div style="background:#131a26;border:1px solid #243044;border-radius:10px;padding:12px 16px;font-size:13px;color:#9ca3af;line-height:1.6;">
+        <div><strong>Máquina:</strong> ${safeMachine}</div>
+        <div><strong>SO:</strong> ${safeOs}</div>
+        <div><strong>Hardware ID:</strong> <code>${safeHw}</code></div>
+      </div>
+      <p style="margin:16px 0 0;font-size:13px;color:#9ca3af;">Gere a licença no painel KeyGuard Admin para enviar o código <code>KG-...</code> ao cliente.</p>
+    </div>
+  `;
+
+  return sendEmail({ to: opts.to, subject, text: textLines.join('\n'), html });
+}

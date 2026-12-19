@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma';
 import { generateLicenseKey, getPublicKeyPem, signLicenseToken } from '../lib/crypto';
+import { getRawEmailConfig, sendLicenseRequestSupportEmail } from '../lib/mailer';
 
 const trialSchema = z.object({
   productSlug: z.string().min(1),
@@ -17,6 +18,17 @@ const licenseActionSchema = z.object({
   hardwareId: z.string().min(8),
   machineName: z.string().optional(),
   os: z.string().optional(),
+});
+
+const licenseRequestSchema = z.object({
+  productSlug: z.string().trim().min(1),
+  hardwareId: z.string().trim().min(8),
+  companyName: z.string().trim().min(2, 'Informe o nome da empresa ou cliente.').max(120),
+  contactEmail: z.string().trim().email('Informe um e-mail válido.').optional().or(z.literal('')),
+  contactPhone: z.string().trim().max(40).optional(),
+  notes: z.string().trim().max(500).optional(),
+  machineName: z.string().trim().max(120).optional(),
+  os: z.string().trim().max(120).optional(),
 });
 
 function addDays(date: Date, days: number): Date {
@@ -315,5 +327,105 @@ export async function publicRoutes(app: FastifyInstance) {
     });
 
     return { ok: true, message: 'Máquina desativada com sucesso.' };
+  });
+
+  app.post('/licenses/request', async (request, reply) => {
+    const parsed = licenseRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: parsed.error.issues[0]?.message || 'Dados inválidos.',
+      });
+    }
+
+    const body = parsed.data;
+    const hasEmail = Boolean(body.contactEmail && body.contactEmail.trim().length > 0);
+    const hasPhone = Boolean(body.contactPhone && body.contactPhone.trim().length > 0);
+    if (!hasEmail && !hasPhone) {
+      return reply.code(400).send({
+        error: 'Informe um e-mail ou telefone/WhatsApp para contato.',
+      });
+    }
+
+    const product = await prisma.product.findUnique({
+      where: { slug: body.productSlug },
+    });
+    if (!product) {
+      return reply.code(404).send({ error: 'Produto não encontrado.' });
+    }
+
+    const recentRequest = await prisma.auditLog.findFirst({
+      where: {
+        action: 'LICENSE_REQUESTED_SUPPORT',
+        actor: body.hardwareId,
+        createdAt: { gt: new Date(Date.now() - 5 * 60 * 1000) },
+      },
+    });
+    if (recentRequest) {
+      return reply.code(429).send({
+        error: 'Já recebemos uma solicitação recente deste computador. Aguarde alguns minutos.',
+      });
+    }
+
+    await prisma.auditLog.create({
+      data: {
+        action: 'LICENSE_REQUESTED_SUPPORT',
+        actor: body.hardwareId,
+        details: {
+          productSlug: product.slug,
+          productName: product.name,
+          companyName: body.companyName,
+          contactEmail: body.contactEmail || null,
+          contactPhone: body.contactPhone || null,
+          machineName: body.machineName || null,
+          os: body.os || null,
+          notes: body.notes || null,
+        },
+      },
+    });
+
+    const cfg = await getRawEmailConfig();
+    const supportTo = cfg?.recoveryEmail || cfg?.fromEmail || '';
+
+    if (cfg?.enabled && supportTo) {
+      const result = await sendLicenseRequestSupportEmail({
+        to: supportTo,
+        productSlug: product.slug,
+        productName: product.name,
+        companyName: body.companyName,
+        contactEmail: body.contactEmail || undefined,
+        contactPhone: body.contactPhone || undefined,
+        notes: body.notes || undefined,
+        hardwareId: body.hardwareId,
+        machineName: body.machineName,
+        os: body.os,
+      });
+
+      if (!result.sent) {
+        await prisma.auditLog.create({
+          data: {
+            action: 'LICENSE_REQUEST_EMAIL_FAILED',
+            actor: body.hardwareId,
+            details: { reason: result.reason },
+          },
+        });
+        return reply.code(502).send({
+          error: 'Pedido registrado no painel, mas houve falha ao enviar e-mail ao suporte.',
+        });
+      }
+
+      return {
+        ok: true,
+        emailed: true,
+        message:
+          'Solicitação enviada ao suporte! Assim que receber o código KG-..., digite-o acima para liberar.',
+      };
+    }
+
+    return {
+      ok: true,
+      emailed: false,
+      message:
+        'Solicitação registrada no painel KeyGuard! (Para receber também por e-mail, ative o SMTP na aba E-mail/SMTP do KeyGuard.)',
+    };
   });
 }
